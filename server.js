@@ -13,6 +13,12 @@ const PORT = process.env.PORT || 8080;
 const TWILIO_WS_PATH = process.env.TWILIO_WS_PATH || "/media";
 const PUBLIC_HOST = process.env.PUBLIC_HOST || "";
 
+// Initialize Twilio client
+const TWILIO_SID = process.env.TWILIO_SID;
+const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
+const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || "+12164467542";
+const twilioClient = TWILIO_SID && TWILIO_AUTH_TOKEN ? require("twilio")(TWILIO_SID, TWILIO_AUTH_TOKEN) : null;
+
 let lkRoom = null;
 let lkAudioSource = null;
 let twilioWsConnection = null; // Store the active Twilio WebSocket connection
@@ -803,6 +809,65 @@ app.use((req, res, next) => {
 
 app.get("/health", (req, res) => {
   res.json({ status: "ok", port: PORT, wsPath: TWILIO_WS_PATH });
+});
+
+app.get("/call", async (req, res) => {
+  try {
+    // Get number from query parameter
+    const number = req.query.number;
+    
+    if (!number) {
+      return res.status(400).json({ 
+        error: "Missing required query parameter: number",
+        example: "/call?number=+1234567890"
+      });
+    }
+
+    if (!twilioClient) {
+      return res.status(500).json({ 
+        error: "Twilio client not configured. Please set TWILIO_SID and TWILIO_AUTH_TOKEN environment variables."
+      });
+    }
+
+    // Determine the public host from environment or request headers
+    let host = PUBLIC_HOST;
+    if (!host) {
+      return res.status(500).json({ 
+        error: "Missing PUBLIC_HOST environment variable."
+      });
+    }
+
+    // Construct TwiML URL
+    const twimlUrl = host ? `${host}/twiml` : `http://localhost:${PORT}/twiml`;
+
+    console.log("=== Making Outbound Call ===");
+    console.log("To:", number);
+    console.log("From:", TWILIO_FROM_NUMBER);
+    console.log("TwiML URL:", twimlUrl);
+    console.log("===========================");
+
+    // Make the call
+    const call = await twilioClient.calls.create({
+      to: number,
+      from: TWILIO_FROM_NUMBER,
+      url: twimlUrl
+    });
+
+    res.json({ 
+      success: true,
+      callSid: call.sid,
+      status: call.status,
+      to: number,
+      from: TWILIO_FROM_NUMBER,
+      twimlUrl: twimlUrl
+    });
+  } catch (error) {
+    console.error("Error making call:", error);
+    res.status(500).json({ 
+      error: "Failed to make call",
+      message: error.message
+    });
+  }
 });
 
 app.all("/twiml", (req, res) => {
