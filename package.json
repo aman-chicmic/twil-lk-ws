@@ -1,0 +1,21 @@
+{
+  "name": "twilio-livekit-bridge",
+  "version": "1.0.0",
+  "description": "Twilio Media Streams -> Node.js WebSocket Bridge -> LiveKit",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test-ws-client.js",
+    "test:all": "./test.sh"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@livekit/rtc-node": "^0.13.21",
+    "dotenv": "^16.0.3",
+    "express": "^4.18.2",
+    "fluent-ffmpeg": "^2.1.2",
+    "livekit-server-sdk": "^1.0.0",
+    "twilio": "^5.10.6",
+    "ws": "^8.13.0"
+  }
+}
