@@ -251,8 +251,12 @@ async function connectLiveKit(wsConnection) {
       throw new Error("LIVEKIT_WS_URL environment variable is not set");
     }
     
-    const token = createToken(process.env.BRIDGE_IDENTITY || "twilio_bridge");
+    // Generate unique room name with timestamp
+    const roomName = `call_assistant_${Date.now()}`;
+    
+    const token = createToken(process.env.BRIDGE_IDENTITY || "twilio_bridge", roomName);
     console.log("Connecting to LiveKit at:", livekitUrl);
+    console.log("Room name:", roomName);
     
     lkRoom = new Room();
     
@@ -480,11 +484,11 @@ async function connectLiveKit(wsConnection) {
     console.log("═══════════════════════════════════════════");
     console.log("📋 ROOM DETAILS:");
     console.log("  Room SID:", roomSid);
-    console.log("  Room Name (from token):", process.env.ROOM_NAME || "(NOT SET IN ENV - THIS IS A PROBLEM!)");
+    console.log("  Room Name:", roomName);
     console.log("  Local participant identity:", lkRoom.localParticipant.identity);
     console.log("  Remote participants:", lkRoom.remoteParticipants.size);
     console.log("═══════════════════════════════════════════");
-    console.log("⚠️  IMPORTANT: Your agent MUST connect to room:", process.env.ROOM_NAME || "(CHECK ROOM_NAME ENV VAR)");
+    console.log("⚠️  IMPORTANT: Your agent MUST connect to room:", roomName);
     console.log("═══════════════════════════════════════════");
     
     // Set up periodic check for participants (every 2 seconds for 30 seconds)
@@ -528,7 +532,7 @@ async function connectLiveKit(wsConnection) {
           console.log("❌ NO AGENT JOINED THE ROOM!");
           console.log("   Make sure:");
           console.log("   1. Your agent server is running");
-          console.log("   2. Agent is configured to join room:", process.env.ROOM_NAME);
+          console.log("   2. Agent is configured to join room:", roomName);
           console.log("   3. Agent dispatch is enabled");
         }
       }

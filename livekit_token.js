@@ -17,14 +17,14 @@ require('dotenv').config();
 // }
 
 
-function createToken(identity) {
+function createToken(identity, roomName) {
   
   const agentName = "twil-call-agent";
 
   const at = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, { identity });
   
   const grant = {
-    room: process.env.ROOM_NAME,
+    room: roomName,
     roomJoin: true,
     canPublish: true,
     canPublishData: true,
