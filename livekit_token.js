@@ -17,11 +17,27 @@ require('dotenv').config();
 // }
 
 
-function createToken(identity, roomName) {
+function createToken(identity, roomName, agentId) {
   
   const agentName = "twil-call-agent";
 
-  const at = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, { identity });
+  // Prepare attributes with agentId if provided
+  const attributes = agentId ? { agent: agentId } : {};
+  
+  // Create AccessToken with identity, ttl, and attributes
+  const tokenOptions = {
+    identity,
+    ttl: '60m'
+  };
+  
+  // Only add attributes if agentId is provided
+  if (agentId) {
+    tokenOptions.attributes = attributes;
+  }
+  
+  console.log("tokenOptions", tokenOptions);
+  
+  const at = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, tokenOptions);
   
   const grant = {
     room: roomName,

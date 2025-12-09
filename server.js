@@ -24,6 +24,9 @@ let lkAudioSource = null;
 let twilioWsConnection = null; // Store the active Twilio WebSocket connection
 let trackPublished = false; // Track if our audio track has been published
 
+// Store agentId by CallSid - Twilio sends CallSid when requesting TwiML
+const callAgentMap = new Map(); // Map<CallSid, agentId>
+
 // Pure JavaScript mulaw to PCM converter (G.711 μ-law)
 // Avoids FFmpeg issues with mulaw input streams
 // Standard μ-law decoding formula
@@ -220,8 +223,9 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
   }
 }
 
-async function connectLiveKit(wsConnection) {
+async function connectLiveKit(wsConnection, agentId) {
   console.log("🔌 connectLiveKit called");
+  console.log("  Agent ID:", agentId || "(not provided)");
   
   // Store WebSocket connection for sending audio back
   twilioWsConnection = wsConnection;
@@ -254,9 +258,10 @@ async function connectLiveKit(wsConnection) {
     // Generate unique room name with timestamp
     const roomName = `call_assistant_${Date.now()}`;
     
-    const token = createToken(process.env.BRIDGE_IDENTITY || "twilio_bridge", roomName);
+    const token = createToken(process.env.BRIDGE_IDENTITY || "twilio_bridge", roomName, agentId);
     console.log("Connecting to LiveKit at:", livekitUrl);
     console.log("Room name:", roomName);
+    console.log("Agent ID:", agentId || "(not provided)");
     
     lkRoom = new Room();
     
@@ -805,6 +810,10 @@ async function processAudioFrame(frame) {
 
 const app = express();
 
+// Body parsing middleware for Twilio POST requests
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+
 // Request logging middleware
 app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
@@ -817,13 +826,21 @@ app.get("/health", (req, res) => {
 
 app.get("/call", async (req, res) => {
   try {
-    // Get number from query parameter
+    // Get number and agentId from query parameters
     const number = req.query.number;
+    const agentId = req.query.agentId;
     
     if (!number) {
       return res.status(400).json({ 
         error: "Missing required query parameter: number",
-        example: "/call?number=+1234567890"
+        example: "/call?number=+1234567890&agentId=agent123"
+      });
+    }
+
+    if (!agentId) {
+      return res.status(400).json({ 
+        error: "Missing required query parameter: agentId",
+        example: "/call?number=+1234567890&agentId=agent123"
       });
     }
 
@@ -841,12 +858,13 @@ app.get("/call", async (req, res) => {
       });
     }
 
-    // Construct TwiML URL
-    const twimlUrl = host ? `${host}/twiml` : `http://localhost:${PORT}/twiml`;
+    // Construct TwiML URL with agentId
+    const twimlUrl = `${host}/twiml?agentId=${encodeURIComponent(agentId)}`;
 
     console.log("=== Making Outbound Call ===");
     console.log("To:", number);
     console.log("From:", TWILIO_FROM_NUMBER);
+    console.log("Agent ID:", agentId);
     console.log("TwiML URL:", twimlUrl);
     console.log("===========================");
 
@@ -863,6 +881,7 @@ app.get("/call", async (req, res) => {
       status: call.status,
       to: number,
       from: TWILIO_FROM_NUMBER,
+      agentId: agentId,
       twimlUrl: twimlUrl
     });
   } catch (error) {
@@ -875,6 +894,28 @@ app.get("/call", async (req, res) => {
 });
 
 app.all("/twiml", (req, res) => {
+  // Extract agentId from query parameters
+  const agentId = req.query.agentId;
+  console.log("AgentId from query:", agentId);
+  
+  // Extract CallSid from Twilio request (can be in query params or body)
+  // Twilio sends CallSid as a query parameter in GET requests or in body for POST
+  const callSid = req.query.CallSid || req.body?.CallSid;
+  
+  console.log("=== Twiml Request Debug ===");
+  console.log("Method:", req.method);
+  console.log("Query params:", JSON.stringify(req.query));
+  console.log("Body:", JSON.stringify(req.body));
+  console.log("CallSid found:", callSid);
+  console.log("AgentId from query:", agentId);
+  console.log("===========================");
+  
+  // Store agentId with CallSid for later retrieval when WebSocket connects
+  if (callSid && agentId) {
+    callAgentMap.set(callSid, agentId);
+    console.log("💾 Stored agentId for CallSid:", callSid, "->", agentId);
+  }
+  
   // Determine the public host from environment or request headers
   let host = PUBLIC_HOST;
   if (!host) {
@@ -891,7 +932,8 @@ app.all("/twiml", (req, res) => {
   const streamUrl = host.replace(/^https?:/, wsProtocol) + TWILIO_WS_PATH;
   
   console.log("=== Twiml Request ===");
-  console.log("Headers:", JSON.stringify(req.headers, null, 2));
+  console.log("CallSid:", callSid || "(not provided)");
+  console.log("Agent ID:", agentId || "(not provided)");
   console.log("PUBLIC_HOST env:", PUBLIC_HOST || "(not set)");
   console.log("Generated stream URL:", streamUrl);
   console.log("===================");
@@ -917,7 +959,8 @@ const connections = new Set();
 wss.on("connection", (ws, req) => {
   console.log("Twilio WSS connected");
   console.log("Connection from:", req.headers.origin || req.headers.host);
-  const conn = { ws, streamSid: null };
+  
+  const conn = { ws, streamSid: null, agentId: null, callSid: null };
   connections.add(conn);
 
   // WebSocket connection error handling
@@ -938,16 +981,35 @@ wss.on("connection", (ws, req) => {
         conn.streamSid = msg.streamSid;
         // Store streamSid on the WebSocket connection for sending audio back
         ws.streamSid = msg.streamSid;
+        
+        // Log full start message to see structure
+        console.log("📋 Full start event message:", JSON.stringify(msg, null, 2));
+        
+        // Extract CallSid from the start event message
+        // Twilio sends callSid in msg.start.callSid
+        const callSid = msg.start?.callSid || msg.callSid;
+        conn.callSid = callSid;
+        
+        // Retrieve agentId from the map using CallSid
+        const agentId = callSid ? callAgentMap.get(callSid) : null;
+        conn.agentId = agentId;
+        
         console.log("═══════════════════════════════════════════");
         console.log("📞 STREAM STARTED");
         console.log("  Stream SID:", msg.streamSid);
+        console.log("  Call SID:", callSid || "(not provided)");
+        console.log("  Agent ID:", agentId || "(not found in map)");
         console.log("  Current lkRoom:", lkRoom ? "EXISTS" : "NULL");
         console.log("  LIVEKIT_WS_URL:", process.env.LIVEKIT_WS_URL || "NOT SET!");
+        if (callSid && !agentId) {
+          console.warn("  ⚠️  WARNING: CallSid found but agentId not in map!");
+          console.warn("     Available CallSids in map:", Array.from(callAgentMap.keys()));
+        }
         console.log("═══════════════════════════════════════════");
         
         try {
           console.log("🚀 Calling connectLiveKit()...");
-          const result = await connectLiveKit(ws);
+          const result = await connectLiveKit(ws, agentId);
           console.log("✅ connectLiveKit() returned successfully");
           console.log("  Result:", result ? "Room object" : "undefined/null");
         } catch (error) {
@@ -1168,6 +1230,13 @@ wss.on("connection", (ws, req) => {
 
   ws.on("close", (code, reason) => {
     console.log("WebSocket closed:", { code, reason: reason.toString() });
+    
+    // Clean up: Remove agentId from map when connection closes
+    if (conn.callSid) {
+      callAgentMap.delete(conn.callSid);
+      console.log("🧹 Cleaned up agentId mapping for CallSid:", conn.callSid);
+    }
+    
     connections.delete(conn);
   });
 });
