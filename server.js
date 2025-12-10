@@ -169,6 +169,7 @@ const EXOTEL_KEEPALIVE_INTERVAL_MS = 500; // send until first media arrives
 const EXOTEL_TEST_TONE_MS = 200;
 const EXOTEL_NO_LIVEKIT = process.env.EXOTEL_NO_LIVEKIT === "1"; // disable LiveKit path and keepalives if set
 const DEFAULT_SAMPLE_RATE = DEFAULT_EXOTEL_SAMPLE_RATE; // alias for clarity
+const EXOTEL_NOISE_GATE = parseInt(process.env.EXOTEL_NOISE_GATE || "400", 10); // abs amplitude threshold; drop frames below
 
 function getStreamIdFromMessage(msg) {
   return msg?.streamSid || msg?.stream_sid || msg?.stream_id || null;
@@ -198,6 +199,19 @@ function getSampleRateFromQuery(req) {
     }
   } catch (_) {}
   return null;
+}
+
+function shouldDropForNoise(pcmBuffer, threshold = EXOTEL_NOISE_GATE) {
+  if (!pcmBuffer || pcmBuffer.length < 2 || threshold <= 0) return false;
+  const view = new DataView(pcmBuffer.buffer, pcmBuffer.byteOffset, pcmBuffer.byteLength);
+  let maxAbs = 0;
+  for (let i = 0; i < pcmBuffer.length; i += 2) {
+    const sample = view.getInt16(i, true);
+    const abs = sample < 0 ? -sample : sample;
+    if (abs > maxAbs) maxAbs = abs;
+    if (maxAbs >= threshold) return false; // early exit if above gate
+  }
+  return true; // all samples below threshold
 }
 
 function ensureExotelState(streamSid) {
@@ -1214,9 +1228,12 @@ wss.on("connection", (ws, req) => {
           twilioWsConnection = ws; // reuse existing sender for agent audio (naming kept for compatibility)
           if (state) {
             const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
-            const pending = conn.pendingSampleRate || msgRate;
+            const pending = conn.pendingSampleRate || msgRate || state.sampleRate;
             if (pending) {
-              state.sampleRate = Number.parseInt(pending, 10) || state.sampleRate;
+              const parsed = Number.parseInt(pending, 10);
+              if (Number.isFinite(parsed) && parsed > 0) {
+                state.sampleRate = parsed;
+              }
             }
           }
           console.log("✅ Exotel connected event; streamSid:", ws.streamSid || "(missing)");
@@ -1258,9 +1275,11 @@ wss.on("connection", (ws, req) => {
           }
           if (state) {
             const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
-            const pending = conn.pendingSampleRate || msgRate;
-            const parsedRate = parseInt(pending || state.sampleRate, 10);
-            state.sampleRate = Number.isFinite(parsedRate) ? parsedRate : state.sampleRate;
+            const pending = conn.pendingSampleRate || msgRate || state.sampleRate;
+            const parsedRate = parseInt(pending || DEFAULT_SAMPLE_RATE, 10);
+            if (Number.isFinite(parsedRate) && parsedRate > 0) {
+              state.sampleRate = parsedRate;
+            }
           }
 
           // Send a quick silence frame back to Exotel to keep the stream alive
@@ -1308,9 +1327,14 @@ wss.on("connection", (ws, req) => {
           const encoding = (msg.media.encoding || msg.media.codec || msg.media.format || msg.start?.media_format?.encoding || "").toLowerCase();
           const rawBuffer = Buffer.from(payload, "base64");
 
-          const sampleRate = getSampleRateFromMessage(msg, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          const msgRate = getSampleRateFromMessage(msg, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          let sampleRate = msgRate;
           if (state) {
-            state.sampleRate = sampleRate;
+            // Prefer existing/pending rate; only adopt msgRate if we don't already have one
+            if (!state.sampleRate && msgRate) {
+              state.sampleRate = msgRate;
+            }
+            sampleRate = state.sampleRate || msgRate || DEFAULT_EXOTEL_SAMPLE_RATE;
             state.mediaCount += 1;
             state.mediaSeen = true;
             if (state.keepAliveTimer) {
@@ -1319,11 +1343,10 @@ wss.on("connection", (ws, req) => {
             }
           }
 
-          let pcmBuffer;
+          let pcmBuffer = rawBuffer;
+          // Only decode mulaw if explicitly indicated
           if (encoding.includes("mulaw")) {
             pcmBuffer = await mulawToPcm(rawBuffer, sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
-          } else {
-            pcmBuffer = rawBuffer;
           }
 
           const targetRate = state?.sampleRate || sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
@@ -1331,6 +1354,10 @@ wss.on("connection", (ws, req) => {
             sampleRate && targetRate && sampleRate !== targetRate
               ? resamplePcm16Mono(pcmBuffer, sampleRate, targetRate)
               : pcmBuffer;
+          // Simple noise gate: drop frames with very low energy to avoid hot-mic STT
+          if (shouldDropForNoise(normalized, EXOTEL_NOISE_GATE)) {
+            return;
+          }
           if (EXOTEL_NO_LIVEKIT) {
             // If LiveKit is disabled, do nothing further (media received successfully)
             return;
