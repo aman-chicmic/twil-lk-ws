@@ -28,6 +28,9 @@ let trackPublished = false; // Track if our audio track has been published
 // Store agentId by CallSid - Twilio sends CallSid when requesting TwiML
 const callAgentMap = new Map(); // Map<CallSid, agentId>
 
+// Per-stream Exotel websocket map (avoid global socket reuse across calls)
+const exotelSockets = new Map(); // streamSid -> ws
+
 // Pure JavaScript mulaw to PCM converter (G.711 μ-law)
 // Avoids FFmpeg issues with mulaw input streams
 // Standard μ-law decoding formula
@@ -156,11 +159,15 @@ let audioFrameCount = 0; // Count for outgoing audio (LiveKit → caller)
 let receivedFrameCount = 0; // Count for incoming audio frames from LiveKit
 // Per-stream state for Exotel audio ingest
 const DEFAULT_EXOTEL_SAMPLE_RATE = 8000;
-const exotelConnectionState = new Map(); // streamSid -> { sampleRate, mediaCount, buffer }
+const exotelConnectionState = new Map(); // streamSid -> { sampleRate, mediaCount, buffer, keepAliveTimer, mediaSeen }
 let audioFrameBuffer = Buffer.alloc(0); // Buffer to batch audio frames
 // At 48kHz, 200ms = 9600 samples → 19200 bytes of 16-bit PCM
 // Smaller batches mean lower latency but more conversions
 const TARGET_BUFFER_SIZE = 19200;
+const EXOTEL_SILENCE_MS = 20; // keepalive frame duration
+const EXOTEL_KEEPALIVE_INTERVAL_MS = 500; // send until first media arrives
+const EXOTEL_TEST_TONE_MS = 200;
+const EXOTEL_NO_LIVEKIT = process.env.EXOTEL_NO_LIVEKIT === "1"; // disable LiveKit path and keepalives if set
 
 function getStreamIdFromMessage(msg) {
   return msg?.streamSid || msg?.stream_sid || msg?.stream_id || null;
@@ -185,6 +192,8 @@ function ensureExotelState(streamSid) {
       sampleRate: DEFAULT_EXOTEL_SAMPLE_RATE,
       mediaCount: 0,
       buffer: Buffer.alloc(0),
+      keepAliveTimer: null,
+      mediaSeen: false,
     });
   }
   return exotelConnectionState.get(streamSid);
@@ -193,10 +202,15 @@ function ensureExotelState(streamSid) {
 function resetExotelState(streamSid, { keepSampleRate = true } = {}) {
   if (!streamSid || !exotelConnectionState.has(streamSid)) return;
   const existing = exotelConnectionState.get(streamSid);
+  if (existing.keepAliveTimer) {
+    clearInterval(existing.keepAliveTimer);
+  }
   exotelConnectionState.set(streamSid, {
     sampleRate: keepSampleRate ? existing.sampleRate : DEFAULT_EXOTEL_SAMPLE_RATE,
     mediaCount: 0,
     buffer: Buffer.alloc(0),
+    keepAliveTimer: null,
+    mediaSeen: false,
   });
 }
 
@@ -219,6 +233,9 @@ function resamplePcm16Mono(inputBuffer, fromRate, toRate) {
 }
 
 async function sendPcmToLiveKit(pcmBuffer, sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE, streamSid = "") {
+  if (EXOTEL_NO_LIVEKIT) {
+    return;
+  }
   if (!lkAudioSource) {
     console.warn("⚠️  LiveKit AudioSource not ready; skipping audio for stream", streamSid || "(unknown)");
     return;
@@ -253,6 +270,83 @@ async function sendPcmToLiveKit(pcmBuffer, sampleRate = DEFAULT_EXOTEL_SAMPLE_RA
     }
   } catch (error) {
     console.error("❌ Error capturing PCM frame from Exotel:", error.message);
+  }
+}
+
+async function flushBufferedExotel(streamSid) {
+  if (!streamSid) return;
+  const state = exotelConnectionState.get(streamSid);
+  if (!state || !state.buffer || state.buffer.length === 0) return;
+  if (!lkAudioSource) {
+    console.warn("⚠️  Cannot flush buffered audio; AudioSource not ready for stream", streamSid);
+    return;
+  }
+  try {
+    await sendPcmToLiveKit(state.buffer, state.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE, streamSid);
+    state.buffer = Buffer.alloc(0);
+    console.log(`📤 Flushed buffered audio for stream ${streamSid}`);
+  } catch (err) {
+    console.error("❌ Error flushing buffered audio:", err.message);
+  }
+}
+
+function buildSilenceFrame(sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE, durationMs = EXOTEL_SILENCE_MS) {
+  const samples = Math.max(1, Math.floor((sampleRate * durationMs) / 1000));
+  const silence = Buffer.alloc(samples * 2); // PCM16 mono
+  return silence.toString("base64");
+}
+
+function buildTestTone(durationMs = EXOTEL_TEST_TONE_MS, frequency = 800, sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE) {
+  const samples = Math.max(1, Math.floor((sampleRate * durationMs) / 1000));
+  const amplitude = 5000;
+  const data = new Int16Array(samples);
+  for (let i = 0; i < samples; i++) {
+    const t = i / sampleRate;
+    const sample = Math.sin(2 * Math.PI * frequency * t) * amplitude;
+    data[i] = Math.max(-32767, Math.min(32767, sample));
+  }
+  return Buffer.from(data.buffer).toString("base64");
+}
+
+async function sendSilenceToExotel(streamSid, sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE) {
+  const ws = exotelSockets.get(streamSid) || twilioWsConnection;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const payload = buildSilenceFrame(sampleRate);
+  const message = {
+    event: "media",
+    streamSid: streamSid,
+    media: {
+      payload,
+    },
+  };
+  try {
+    ws.send(JSON.stringify(message));
+    console.log("📤 Sent keepalive/silence frame to Exotel");
+  } catch (err) {
+    console.warn("⚠️ Failed to send keepalive/silence to Exotel:", err.message);
+  }
+}
+
+async function sendTestToneToExotel(streamSid, sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE) {
+  const ws = exotelSockets.get(streamSid) || twilioWsConnection;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const payload = buildTestTone(EXOTEL_TEST_TONE_MS, 800, sampleRate);
+  const message = {
+    event: "media",
+    streamSid: streamSid,
+    media: {
+      payload,
+    },
+  };
+  try {
+    ws.send(JSON.stringify(message));
+    console.log("🔊 Sent test tone to Exotel");
+  } catch (err) {
+    console.warn("⚠️ Failed to send test tone to Exotel:", err.message);
   }
 }
 
@@ -317,7 +411,7 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
   }
 }
 
-async function connectLiveKit(wsConnection, agentId) {
+async function connectLiveKit(wsConnection, agentId, streamSid = null) {
   console.log("🔌 connectLiveKit called");
   console.log("  Agent ID:", agentId || "(not provided)");
   
@@ -535,6 +629,12 @@ async function connectLiveKit(wsConnection, agentId) {
       // LiveKit may assign SID asynchronously after audio starts flowing
       // The track might work even without an immediate SID
       trackPublished = true;
+      // Flush any buffered Exotel audio now that publishing is underway
+      if (streamSid) {
+        setTimeout(() => {
+          flushBufferedExotel(streamSid);
+        }, 0);
+      }
       
       if (trackSid) {
         console.log("🎯 Track publication complete - ready to send audio to LiveKit");
@@ -1084,59 +1184,117 @@ wss.on("connection", (ws, req) => {
       console.log("📨 Received event:", event, "streamSid:", streamSid || "(unknown)");
     }
 
+
     try {
       switch (event) {
         case "connected": {
           // Exotel sends an initial connected event
-          ws.streamSid = streamSid;
+          console.log("📋 Full connected event:", JSON.stringify(msg, null, 2));
+          // Some gateways include stream_sid only on start; capture any early hint
+          ws.streamSid = streamSid || msg.stream_sid || msg.streamSid;
+          if (ws.streamSid) {
+            exotelSockets.set(ws.streamSid, ws);
+          }
           twilioWsConnection = ws; // reuse existing sender for agent audio (naming kept for compatibility)
           if (state) {
             state.sampleRate = getSampleRateFromMessage(msg, state.sampleRate);
           }
-          console.log("✅ Exotel connected event; streamSid:", streamSid || "(missing)");
+          console.log("✅ Exotel connected event; streamSid:", ws.streamSid || "(missing)");
+          // If LiveKit disabled, skip proactive media
+          if (!EXOTEL_NO_LIVEKIT && ws.streamSid) {
+            await sendTestToneToExotel(ws.streamSid, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+            const st = ensureExotelState(ws.streamSid);
+            if (st && !st.keepAliveTimer) {
+              st.keepAliveTimer = setInterval(() => {
+                if (!st.mediaSeen) {
+                  sendSilenceToExotel(ws.streamSid, st.sampleRate);
+                } else {
+                  clearInterval(st.keepAliveTimer);
+                  st.keepAliveTimer = null;
+                }
+              }, EXOTEL_KEEPALIVE_INTERVAL_MS);
+            }
+          }
           break;
         }
         case "start": {
-          ws.streamSid = streamSid;
+          console.log("📋 Full start event message:", JSON.stringify(msg, null, 2));
+          // Normalize IDs and metadata
+          const normalizedStreamSid = msg.start?.stream_sid || msg.start?.streamSid || msg.stream_sid || msg.streamSid || streamSid;
+          const callSid = msg.start?.call_sid || msg.start?.callSid || msg.callSid || msg.start?.call_id;
+          const agentIdFromCustom = msg.start?.custom_parameters?.agentId || msg.start?.custom_parameters?.agent_id;
+          ws.streamSid = normalizedStreamSid;
           twilioWsConnection = ws;
-          const callSid = msg.start?.callSid || msg.callSid || msg.start?.call_id;
+          conn.streamSid = normalizedStreamSid;
           conn.callSid = callSid;
-          const agentId = callSid ? callAgentMap.get(callSid) : null;
+          if (normalizedStreamSid) {
+            exotelSockets.set(normalizedStreamSid, ws);
+          }
+          // Prefer custom param agentId; fall back to map
+          const agentId = agentIdFromCustom || (callSid ? callAgentMap.get(callSid) : null);
           conn.agentId = agentId;
+          if (callSid && agentId) {
+            callAgentMap.set(callSid, agentId); // ensure future lookups succeed
+          }
           if (state) {
-            state.sampleRate = getSampleRateFromMessage(msg, state.sampleRate);
+            const parsedRate = parseInt(getSampleRateFromMessage(msg, state.sampleRate), 10);
+            state.sampleRate = Number.isFinite(parsedRate) ? parsedRate : state.sampleRate;
+          }
+
+          // Send a quick silence frame back to Exotel to keep the stream alive
+          if (!EXOTEL_NO_LIVEKIT && normalizedStreamSid) {
+            await sendSilenceToExotel(normalizedStreamSid, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+            const st = ensureExotelState(normalizedStreamSid);
+            if (st && !st.keepAliveTimer) {
+              st.keepAliveTimer = setInterval(() => {
+                if (!st.mediaSeen) {
+                  sendSilenceToExotel(normalizedStreamSid, st.sampleRate);
+                } else {
+                  clearInterval(st.keepAliveTimer);
+                  st.keepAliveTimer = null;
+                }
+              }, EXOTEL_KEEPALIVE_INTERVAL_MS);
+            }
           }
 
           console.log("═══════════════════════════════════════════");
           console.log("📞 EXOTEL STREAM STARTED");
-          console.log("  Stream SID:", streamSid || "(not provided)");
+          console.log("  Stream SID:", normalizedStreamSid || "(not provided)");
           console.log("  Call SID:", callSid || "(not provided)");
           console.log("  Agent ID:", agentId || "(not found in map)");
           console.log("  Sample rate (reported):", state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
           console.log("═══════════════════════════════════════════");
 
-          try {
-            const result = await connectLiveKit(ws, agentId);
-            console.log("✅ connectLiveKit() returned successfully");
-            console.log("  Result:", result ? "Room object" : "undefined/null");
-          } catch (error) {
-            console.error("❌ ERROR IN connectLiveKit():", error.message);
+          if (!EXOTEL_NO_LIVEKIT) {
+            try {
+              const result = await connectLiveKit(ws, agentId, normalizedStreamSid);
+              console.log("✅ connectLiveKit() returned successfully");
+              await flushBufferedExotel(normalizedStreamSid);
+            } catch (error) {
+              console.error("❌ ERROR IN connectLiveKit():", error.message);
+            }
           }
           break;
         }
         case "media": {
+          console.log("📡 Received media event");
           if (!msg.media || !msg.media.payload) {
             return;
           }
 
           const payload = msg.media.payload;
-          const encoding = (msg.media.encoding || msg.media.codec || msg.media.format || "").toLowerCase();
+          const encoding = (msg.media.encoding || msg.media.codec || msg.media.format || msg.start?.media_format?.encoding || "").toLowerCase();
           const rawBuffer = Buffer.from(payload, "base64");
 
           const sampleRate = getSampleRateFromMessage(msg, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
           if (state) {
             state.sampleRate = sampleRate;
             state.mediaCount += 1;
+            state.mediaSeen = true;
+            if (state.keepAliveTimer) {
+              clearInterval(state.keepAliveTimer);
+              state.keepAliveTimer = null;
+            }
           }
 
           let pcmBuffer;
@@ -1147,6 +1305,17 @@ wss.on("connection", (ws, req) => {
           }
 
           const normalized = resamplePcm16Mono(pcmBuffer, sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE, DEFAULT_EXOTEL_SAMPLE_RATE);
+          if (EXOTEL_NO_LIVEKIT) {
+            // If LiveKit is disabled, do nothing further (media received successfully)
+            return;
+          }
+          if (!lkAudioSource) {
+            if (state) {
+              state.buffer = Buffer.concat([state.buffer, normalized]);
+              console.log("⏸️  Buffered media while AudioSource not ready; buffer bytes:", state.buffer.length);
+            }
+            return;
+          }
           await sendPcmToLiveKit(normalized, DEFAULT_EXOTEL_SAMPLE_RATE, streamSid);
           break;
         }
@@ -1162,14 +1331,13 @@ wss.on("connection", (ws, req) => {
           break;
         }
         case "stop": {
-          console.log(`🛑 Exotel stop event for stream ${streamSid || "(unknown)"}`);
+          console.log(`🛑 Exotel stop event for stream ${streamSid || "(unknown)"}`, msg);
           resetExotelState(streamSid, { keepSampleRate: false });
           if (conn.callSid) {
             callAgentMap.delete(conn.callSid);
           }
-          try {
-            ws.close(1000, "stop");
-          } catch (_) {}
+          exotelSockets.delete(streamSid);
+          // Let Exotel close; avoid double-close warnings on our side
           break;
         }
         default: {
@@ -1191,6 +1359,7 @@ wss.on("connection", (ws, req) => {
     }
     if (conn.streamSid) {
       exotelConnectionState.delete(conn.streamSid);
+      exotelSockets.delete(conn.streamSid);
     }
     
     connections.delete(conn);
