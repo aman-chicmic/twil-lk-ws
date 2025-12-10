@@ -168,6 +168,7 @@ const EXOTEL_SILENCE_MS = 20; // keepalive frame duration
 const EXOTEL_KEEPALIVE_INTERVAL_MS = 500; // send until first media arrives
 const EXOTEL_TEST_TONE_MS = 200;
 const EXOTEL_NO_LIVEKIT = process.env.EXOTEL_NO_LIVEKIT === "1"; // disable LiveKit path and keepalives if set
+const DEFAULT_SAMPLE_RATE = DEFAULT_EXOTEL_SAMPLE_RATE; // alias for clarity
 
 function getStreamIdFromMessage(msg) {
   return msg?.streamSid || msg?.stream_sid || msg?.stream_id || null;
@@ -183,6 +184,20 @@ function getSampleRateFromMessage(msg, fallback = DEFAULT_EXOTEL_SAMPLE_RATE) {
     msg?.start?.sampleRate ||
     fallback
   );
+}
+
+function getSampleRateFromQuery(req) {
+  try {
+    const url = new URL(req.url, "http://placeholder");
+    const sr = url.searchParams.get("sample-rate") || url.searchParams.get("sample_rate");
+    if (sr) {
+      const parsed = parseInt(sr, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  } catch (_) {}
+  return null;
 }
 
 function ensureExotelState(streamSid) {
@@ -411,7 +426,7 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
   }
 }
 
-async function connectLiveKit(wsConnection, agentId, streamSid = null) {
+async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRateOverride = null) {
   console.log("🔌 connectLiveKit called");
   console.log("  Agent ID:", agentId || "(not provided)");
   
@@ -473,11 +488,11 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null) {
     }
 
     // AudioSource constructor takes: (sampleRate, numChannels, queueSize)
-    // Use 8kHz to match Twilio's mulaw sample rate and avoid resampling issues
+    const targetRate = sampleRateOverride || DEFAULT_SAMPLE_RATE;
     console.log("🎙️  Creating AudioSource for sending caller audio to LiveKit...");
-    console.log("  Sample rate: 8000 Hz (matches Twilio mulaw rate)");
+    console.log("  Sample rate:", targetRate, "Hz");
     console.log("  Channels: 1 (mono)");
-    lkAudioSource = new AudioSource(8000, 1);
+    lkAudioSource = new AudioSource(targetRate, 1);
     
     // Wait for AudioSource to be ready with timeout
     console.log("⏳ Waiting for AudioSource to be ready...");
@@ -1156,6 +1171,7 @@ wss.on("connection", (ws, req) => {
   console.log("Connection from:", req.headers.origin || req.headers.host);
   
   const conn = { ws, streamSid: null, agentId: null, callSid: null };
+  conn.pendingSampleRate = getSampleRateFromQuery(req);
   connections.add(conn);
 
   // WebSocket connection error handling
@@ -1197,7 +1213,11 @@ wss.on("connection", (ws, req) => {
           }
           twilioWsConnection = ws; // reuse existing sender for agent audio (naming kept for compatibility)
           if (state) {
-            state.sampleRate = getSampleRateFromMessage(msg, state.sampleRate);
+            const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
+            const pending = conn.pendingSampleRate || msgRate;
+            if (pending) {
+              state.sampleRate = Number.parseInt(pending, 10) || state.sampleRate;
+            }
           }
           console.log("✅ Exotel connected event; streamSid:", ws.streamSid || "(missing)");
           // If LiveKit disabled, skip proactive media
@@ -1237,7 +1257,9 @@ wss.on("connection", (ws, req) => {
             callAgentMap.set(callSid, agentId); // ensure future lookups succeed
           }
           if (state) {
-            const parsedRate = parseInt(getSampleRateFromMessage(msg, state.sampleRate), 10);
+            const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
+            const pending = conn.pendingSampleRate || msgRate;
+            const parsedRate = parseInt(pending || state.sampleRate, 10);
             state.sampleRate = Number.isFinite(parsedRate) ? parsedRate : state.sampleRate;
           }
 
@@ -1267,7 +1289,7 @@ wss.on("connection", (ws, req) => {
 
           if (!EXOTEL_NO_LIVEKIT) {
             try {
-              const result = await connectLiveKit(ws, agentId, normalizedStreamSid);
+              const result = await connectLiveKit(ws, agentId, normalizedStreamSid, state?.sampleRate);
               console.log("✅ connectLiveKit() returned successfully");
               await flushBufferedExotel(normalizedStreamSid);
             } catch (error) {
@@ -1304,7 +1326,11 @@ wss.on("connection", (ws, req) => {
             pcmBuffer = rawBuffer;
           }
 
-          const normalized = resamplePcm16Mono(pcmBuffer, sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE, DEFAULT_EXOTEL_SAMPLE_RATE);
+          const targetRate = state?.sampleRate || sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
+          const normalized =
+            sampleRate && targetRate && sampleRate !== targetRate
+              ? resamplePcm16Mono(pcmBuffer, sampleRate, targetRate)
+              : pcmBuffer;
           if (EXOTEL_NO_LIVEKIT) {
             // If LiveKit is disabled, do nothing further (media received successfully)
             return;
