@@ -10,7 +10,8 @@ const { Room, AudioSource, LocalAudioTrack, RoomEvent, Track, TrackKind, TrackSo
 require('dotenv').config();
 
 const PORT = process.env.PORT || 8080;
-const TWILIO_WS_PATH = process.env.TWILIO_WS_PATH || "/media";
+// Exotel websocket path (fallback to previous TWILIO_WS_PATH env for compatibility)
+const EXOTEL_WS_PATH = process.env.EXOTEL_WS_PATH || process.env.TWILIO_WS_PATH || "/media";
 const PUBLIC_HOST = process.env.PUBLIC_HOST || "";
 
 // Initialize Twilio client
@@ -151,16 +152,109 @@ function pcmToMulaw(pcmBuffer, inRate = 48000) {
   });
 }
 
-let audioFrameCount = 0; // Count for outgoing audio (LiveKit → Twilio)
+let audioFrameCount = 0; // Count for outgoing audio (LiveKit → caller)
 let receivedFrameCount = 0; // Count for incoming audio frames from LiveKit
-let incomingMediaCount = 0; // Count for incoming media packets from Twilio → LiveKit
+// Per-stream state for Exotel audio ingest
+const DEFAULT_EXOTEL_SAMPLE_RATE = 8000;
+const exotelConnectionState = new Map(); // streamSid -> { sampleRate, mediaCount, buffer }
 let audioFrameBuffer = Buffer.alloc(0); // Buffer to batch audio frames
-let incomingMulawBuffer = Buffer.alloc(0); // Buffer to batch incoming mulaw packets from Twilio
-// At 8kHz, 200ms of mulaw = 1600 bytes (20ms per packet × 10 packets = 200ms)
-const INCOMING_MULAW_TARGET_SIZE = 1600;
 // At 48kHz, 200ms = 9600 samples → 19200 bytes of 16-bit PCM
 // Smaller batches mean lower latency but more conversions
 const TARGET_BUFFER_SIZE = 19200;
+
+function getStreamIdFromMessage(msg) {
+  return msg?.streamSid || msg?.stream_sid || msg?.stream_id || null;
+}
+
+function getSampleRateFromMessage(msg, fallback = DEFAULT_EXOTEL_SAMPLE_RATE) {
+  return (
+    msg?.media?.sampleRate ||
+    msg?.media?.sample_rate ||
+    msg?.mediaFormat?.sample_rate ||
+    msg?.mediaFormat?.sampleRate ||
+    msg?.start?.sample_rate ||
+    msg?.start?.sampleRate ||
+    fallback
+  );
+}
+
+function ensureExotelState(streamSid) {
+  if (!streamSid) return null;
+  if (!exotelConnectionState.has(streamSid)) {
+    exotelConnectionState.set(streamSid, {
+      sampleRate: DEFAULT_EXOTEL_SAMPLE_RATE,
+      mediaCount: 0,
+      buffer: Buffer.alloc(0),
+    });
+  }
+  return exotelConnectionState.get(streamSid);
+}
+
+function resetExotelState(streamSid, { keepSampleRate = true } = {}) {
+  if (!streamSid || !exotelConnectionState.has(streamSid)) return;
+  const existing = exotelConnectionState.get(streamSid);
+  exotelConnectionState.set(streamSid, {
+    sampleRate: keepSampleRate ? existing.sampleRate : DEFAULT_EXOTEL_SAMPLE_RATE,
+    mediaCount: 0,
+    buffer: Buffer.alloc(0),
+  });
+}
+
+// Simple linear down/upsample for mono PCM16
+function resamplePcm16Mono(inputBuffer, fromRate, toRate) {
+  if (!inputBuffer || inputBuffer.length === 0) return Buffer.alloc(0);
+  if (!fromRate || !toRate || fromRate === toRate) return inputBuffer;
+  const inSamples = inputBuffer.length / 2;
+  const outSamples = Math.floor(inSamples * (toRate / fromRate));
+  if (outSamples <= 0) return Buffer.alloc(0);
+  const output = new Int16Array(outSamples);
+  for (let i = 0; i < outSamples; i++) {
+    const inIndex = Math.floor((i * fromRate) / toRate);
+    const byteIndex = inIndex * 2;
+    if (byteIndex + 1 < inputBuffer.length) {
+      output[i] = inputBuffer.readInt16LE(byteIndex);
+    }
+  }
+  return Buffer.from(output.buffer);
+}
+
+async function sendPcmToLiveKit(pcmBuffer, sampleRate = DEFAULT_EXOTEL_SAMPLE_RATE, streamSid = "") {
+  if (!lkAudioSource) {
+    console.warn("⚠️  LiveKit AudioSource not ready; skipping audio for stream", streamSid || "(unknown)");
+    return;
+  }
+
+  if (!pcmBuffer || pcmBuffer.length === 0) {
+    return;
+  }
+
+  try {
+    const samples = pcmBuffer.length / 2;
+    const pcmArray = new Int16Array(samples);
+    for (let i = 0; i < samples; i++) {
+      pcmArray[i] = pcmBuffer.readInt16LE(i * 2);
+    }
+
+    const audioFrame = new AudioFrame(pcmArray, sampleRate, 1, samples);
+    await lkAudioSource.captureFrame(audioFrame);
+
+    if (receivedFrameCount < 5) {
+      console.log("✅ Captured audio from Exotel:", {
+        streamSid,
+        samples,
+        sampleRate,
+        bufferBytes: pcmBuffer.length,
+      });
+    }
+
+    receivedFrameCount++;
+    if (receivedFrameCount % 100 === 0) {
+      console.log(`📤 Captured ${receivedFrameCount} frames from Exotel (caller → agent)`);
+    }
+  } catch (error) {
+    console.error("❌ Error capturing PCM frame from Exotel:", error.message);
+  }
+}
 
 async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
   if (!twilioWsConnection || twilioWsConnection.readyState !== WebSocket.OPEN) {
@@ -821,7 +915,7 @@ app.use((req, res, next) => {
 });
 
 app.get("/health", (req, res) => {
-  res.json({ status: "ok", port: PORT, wsPath: TWILIO_WS_PATH });
+  res.json({ status: "ok", port: PORT, wsPath: EXOTEL_WS_PATH });
 });
 
 app.get("/call", async (req, res) => {
@@ -929,7 +1023,7 @@ app.all("/twiml", (req, res) => {
   
   // Convert http/https to ws/wss for WebSocket URL
   const wsProtocol = host.startsWith('https') ? 'wss:' : 'ws';
-  const streamUrl = host.replace(/^https?:/, wsProtocol) + TWILIO_WS_PATH;
+  const streamUrl = host.replace(/^https?:/, wsProtocol) + EXOTEL_WS_PATH;
   
   console.log("=== Twiml Request ===");
   console.log("CallSid:", callSid || "(not provided)");
@@ -943,7 +1037,8 @@ app.all("/twiml", (req, res) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server, path: TWILIO_WS_PATH });
+// Exotel streams connect here; path is configurable for backwards compatibility
+const wss = new WebSocket.Server({ server, path: EXOTEL_WS_PATH });
 
 // WebSocket server error handling
 wss.on("error", (error) => {
@@ -951,13 +1046,13 @@ wss.on("error", (error) => {
 });
 
 wss.on("listening", () => {
-  console.log(`WebSocket server listening on path: ${TWILIO_WS_PATH}`);
+  console.log(`WebSocket server listening on path: ${EXOTEL_WS_PATH}`);
 });
 
 const connections = new Set();
 
 wss.on("connection", (ws, req) => {
-  console.log("Twilio WSS connected");
+  console.log("Exotel WSS connected");
   console.log("Connection from:", req.headers.origin || req.headers.host);
   
   const conn = { ws, streamSid: null, agentId: null, callSid: null };
@@ -969,262 +1064,120 @@ wss.on("connection", (ws, req) => {
   });
 
   ws.on("message", async (raw) => {
+    let msg;
     try {
-      const msg = JSON.parse(raw.toString());
-      
-      // Remove verbose logging - only log important events
-      if (msg.event !== "media") {
-        console.log("📨 Received event:", msg.event);
-      }
-      
-      if (msg.event === "start") {
-        conn.streamSid = msg.streamSid;
-        // Store streamSid on the WebSocket connection for sending audio back
-        ws.streamSid = msg.streamSid;
-        
-        // Log full start message to see structure
-        console.log("📋 Full start event message:", JSON.stringify(msg, null, 2));
-        
-        // Extract CallSid from the start event message
-        // Twilio sends callSid in msg.start.callSid
-        const callSid = msg.start?.callSid || msg.callSid;
-        conn.callSid = callSid;
-        
-        // Retrieve agentId from the map using CallSid
-        const agentId = callSid ? callAgentMap.get(callSid) : null;
-        conn.agentId = agentId;
-        
-        console.log("═══════════════════════════════════════════");
-        console.log("📞 STREAM STARTED");
-        console.log("  Stream SID:", msg.streamSid);
-        console.log("  Call SID:", callSid || "(not provided)");
-        console.log("  Agent ID:", agentId || "(not found in map)");
-        console.log("  Current lkRoom:", lkRoom ? "EXISTS" : "NULL");
-        console.log("  LIVEKIT_WS_URL:", process.env.LIVEKIT_WS_URL || "NOT SET!");
-        if (callSid && !agentId) {
-          console.warn("  ⚠️  WARNING: CallSid found but agentId not in map!");
-          console.warn("     Available CallSids in map:", Array.from(callAgentMap.keys()));
-        }
-        console.log("═══════════════════════════════════════════");
-        
-        try {
-          console.log("🚀 Calling connectLiveKit()...");
-          const result = await connectLiveKit(ws, agentId);
-          console.log("✅ connectLiveKit() returned successfully");
-          console.log("  Result:", result ? "Room object" : "undefined/null");
-        } catch (error) {
-          console.error("═══════════════════════════════════════════");
-          console.error("❌ ERROR IN connectLiveKit():");
-          console.error("  Message:", error.message);
-          console.error("  Name:", error.name);
-          if (error.stack) {
-            console.error("  Stack:", error.stack.split('\n').slice(0, 5).join('\n'));
-          }
-          console.error("═══════════════════════════════════════════");
-        }
-      }
-
-      if (msg.event === "media") {
-        try {
-          // Skip if LiveKit is not connected yet
-          if (!lkAudioSource) {
-            if (incomingMediaCount === 0) {
-              console.warn("⚠️  Received media from Twilio but LiveKit AudioSource not ready yet");
-              console.warn("  This might mean LiveKit hasn't connected yet. Check if connectLiveKit was called.");
-            }
-            return;
-          }
-
-          if (!msg.media || !msg.media.payload) {
-            return; // Skip empty media packets
-          }
-
-          const mulaw = Buffer.from(msg.media.payload, "base64");
-          
-          // Skip if buffer is too small (likely invalid)
-          if (mulaw.length === 0) {
-            return;
-          }
-
-          // Log first few media packets for debugging
-          if (incomingMediaCount === 0) {
-            console.log("═══════════════════════════════════════════");
-            console.log("🎤 Received first audio packet from Twilio:");
-            console.log("  Mulaw length:", mulaw.length, "bytes");
-            console.log("  AudioSource ready:", !!lkAudioSource);
-            console.log("  Room connected:", !!lkRoom);
-            if (lkRoom) {
-              const localTracks = Array.from(lkRoom.localParticipant.trackPublications.values());
-              console.log("  Published tracks:", localTracks.length);
-              for (const pub of localTracks) {
-                console.log(`    - ${pub.trackName || 'unnamed'} (SID: ${pub.trackSid || 'pending'})`);
-              }
-            }
-            console.log("  Will batch packets until we have ~200ms of audio before converting");
-            console.log("═══════════════════════════════════════════");
-          }
-
-          incomingMediaCount++;
-          
-          // Batch mulaw packets together for more efficient conversion
-          // Small packets cause FFmpeg errors, so accumulate until we have enough data
-          incomingMulawBuffer = Buffer.concat([incomingMulawBuffer, mulaw]);
-          
-          if (incomingMediaCount <= 3) {
-            console.log(`📊 Mulaw batching: buffer=${incomingMulawBuffer.length} bytes, target=${INCOMING_MULAW_TARGET_SIZE} bytes`);
-          }
-          
-          // Convert when we have enough data (~200ms at 8kHz = 1600 bytes of mulaw)
-          if (incomingMulawBuffer.length >= INCOMING_MULAW_TARGET_SIZE) {
-            const mulawToConvert = incomingMulawBuffer;
-            incomingMulawBuffer = Buffer.alloc(0); // Reset buffer
-            
-            try {
-              if (incomingMediaCount <= 15) {
-                console.log("🔄 Converting mulaw batch:", mulawToConvert.length, "bytes");
-              }
-              const pcm = await mulawToPcm(mulawToConvert, 8000);
-              if (incomingMediaCount <= 15) {
-                console.log("✅ Conversion successful, PCM:", pcm.length, "bytes");
-              }
-              const samples = pcm.length / 2;
-
-              // Only send audio if we have a published track
-              const hasPublishedTrack = trackPublished && lkRoom && lkRoom.localParticipant.trackPublications.size > 0;
-              
-              if (!hasPublishedTrack && incomingMediaCount <= 10) {
-                console.warn(`⚠️  Cannot send audio to LiveKit: track not published yet (received ${incomingMediaCount} packets so far)`);
-                console.warn(`   trackPublished flag: ${trackPublished}`);
-                console.warn(`   Published tracks: ${lkRoom ? lkRoom.localParticipant.trackPublications.size : 0}`);
-                console.warn(`   AudioSource ready: ${!!lkAudioSource}`);
-              }
-              
-              if (samples > 0 && lkAudioSource && hasPublishedTrack) {
-                // AudioSource.captureFrame requires Int16Array, not Buffer
-                // Create a new Int16Array copy from the Buffer to ensure proper format
-                let pcmArray;
-                if (pcm instanceof Int16Array) {
-                  pcmArray = pcm;
-                } else if (pcm instanceof Buffer) {
-                  // Create a new Int16Array by copying data from Buffer
-                  // This ensures proper memory alignment and format
-                  pcmArray = new Int16Array(samples);
-                  for (let i = 0; i < samples; i++) {
-                    pcmArray[i] = pcm.readInt16LE(i * 2);
-                  }
-                } else {
-                  throw new Error(`Unexpected PCM data type: ${pcm.constructor.name}`);
-                }
-                
-                // Create AudioFrame object (required by LiveKit)
-                // AudioFrame constructor: (data, sampleRate, channels, samplesPerChannel)
-                const audioFrame = new AudioFrame(
-                  pcmArray,        // data: Int16Array
-                  8000,            // sampleRate
-                  1,               // channels
-                  samples          // samplesPerChannel
-                );
-                
-                try {
-                  await lkAudioSource.captureFrame(audioFrame);
-                  
-                  // Log first few successful captures with detailed info
-                  if (incomingMediaCount <= 5) {
-                    console.log("═══════════════════════════════════════════");
-                    console.log("✅ Audio frame captured successfully:", samples, "samples");
-                    console.log("   AudioSource state:", {
-                      sampleRate: lkAudioSource.sampleRate,
-                      numChannels: lkAudioSource.numChannels,
-                      queueSize: lkAudioSource.queueSize
-                    });
-                    // Verify track is still published
-                    if (lkRoom) {
-                      const localTracks = Array.from(lkRoom.localParticipant.trackPublications.values());
-                      console.log("   Published tracks:", localTracks.length);
-                      for (const pub of localTracks) {
-                        const sid = pub.trackSid || 'pending';
-                        const name = pub.trackName || 'unnamed';
-                        console.log(`     - Track: ${name} (SID: ${sid})`);
-                      }
-                      // Check if agent is subscribed
-                      const remoteParticipants = Array.from(lkRoom.remoteParticipants.values());
-                      console.log("   Remote participants:", remoteParticipants.length);
-                      for (const participant of remoteParticipants) {
-                        console.log(`     - ${participant.identity} has ${participant.trackPublications.size} track publications`);
-                      }
-                    }
-                    console.log("═══════════════════════════════════════════");
-                  }
-                  
-                  // Log every 50 packets to verify continuous audio flow
-                  if (incomingMediaCount % 50 === 0) {
-                    console.log(`🎤 Captured ${incomingMediaCount} audio frames (caller → agent)`);
-                  }
-                } catch (captureError) {
-                  // Check if this is an InvalidState error (track might be disconnected)
-                  if (captureError.message && captureError.message.includes("InvalidState")) {
-                    console.error("❌ AudioSource is in invalid state - track may be disconnected");
-                    console.error("  This might mean the track was unpublished or the connection was lost");
-                    console.error("  Error:", captureError.message);
-                    
-                    // Verify track is still published
-                    if (lkRoom) {
-                      const localTracks = Array.from(lkRoom.localParticipant.trackPublications.values());
-                      console.error("  Currently published tracks:", localTracks.length);
-                      if (localTracks.length === 0) {
-                        console.error("  ⚠️  NO TRACKS PUBLISHED! Audio cannot be sent.");
-                      }
-                    }
-                  } else {
-                    console.error("❌ Error capturing audio frame:", captureError.message);
-                    console.error("  Error details:", captureError);
-                    console.error("  Frame info:", {
-                      samples,
-                      sampleRate: 8000,
-                      channels: 1,
-                      dataLength: audioFrame.data?.length || 0
-                    });
-                  }
-                }
-                
-                if (incomingMediaCount <= 15) { // Log first 3 batches (15 packets)
-                  console.log("✅ Successfully sent batched audio to LiveKit:");
-                  console.log("  Mulaw batch size:", mulawToConvert.length, "bytes");
-                  console.log("  PCM output size:", pcm.length, "bytes");
-                  console.log("  Samples:", samples);
-                }
-                
-                // Log every 100 packets (about every 2 seconds at 8kHz)
-                if (incomingMediaCount % 100 === 0) {
-                  console.log(`📤 Processed ${incomingMediaCount} mulaw packets, sent to LiveKit (caller → agent)`);
-                }
-              } else if (incomingMediaCount <= 10) {
-                const hasPublishedTrack = lkRoom && lkRoom.localParticipant.trackPublications.size > 0;
-                console.warn("⚠️  Cannot send audio:");
-                console.warn(`   samples=${samples}, audioSource=${!!lkAudioSource}, hasPublishedTrack=${hasPublishedTrack}`);
-                console.warn(`   Published tracks: ${lkRoom ? lkRoom.localParticipant.trackPublications.size : 0}`);
-              }
-            } catch (conversionError) {
-              console.error("❌ Error converting mulaw batch to PCM:");
-              console.error("  Error message:", conversionError.message);
-              console.error("  Error name:", conversionError.name);
-              console.error("  Error stack:", conversionError.stack ? conversionError.stack.substring(0, 500) : "No stack");
-              console.error("  Buffer length:", mulawToConvert ? mulawToConvert.length : "unknown");
-              // Continue processing even if one batch fails
-            }
-          }
-        } catch (error) {
-          // Log ALL errors now to debug the issue
-          console.error("❌ Error processing media from Twilio:", error.message);
-          console.error("  Error details:", error);
-          if (error.stack) {
-            console.error("  Stack:", error.stack.substring(0, 500));
-          }
-        }
-      }
+      msg = JSON.parse(raw.toString());
     } catch (error) {
       console.error("Error parsing WebSocket message:", error.message);
       console.error("Raw message:", raw.toString().substring(0, 100));
+      return;
+    }
+
+    const event = msg?.event;
+    const streamSid = getStreamIdFromMessage(msg) || conn.streamSid;
+    if (streamSid && !conn.streamSid) {
+      conn.streamSid = streamSid;
+    }
+    const state = streamSid ? ensureExotelState(streamSid) : null;
+
+    if (event !== "media") {
+      console.log("📨 Received event:", event, "streamSid:", streamSid || "(unknown)");
+    }
+
+    try {
+      switch (event) {
+        case "connected": {
+          // Exotel sends an initial connected event
+          ws.streamSid = streamSid;
+          twilioWsConnection = ws; // reuse existing sender for agent audio (naming kept for compatibility)
+          if (state) {
+            state.sampleRate = getSampleRateFromMessage(msg, state.sampleRate);
+          }
+          console.log("✅ Exotel connected event; streamSid:", streamSid || "(missing)");
+          break;
+        }
+        case "start": {
+          ws.streamSid = streamSid;
+          twilioWsConnection = ws;
+          const callSid = msg.start?.callSid || msg.callSid || msg.start?.call_id;
+          conn.callSid = callSid;
+          const agentId = callSid ? callAgentMap.get(callSid) : null;
+          conn.agentId = agentId;
+          if (state) {
+            state.sampleRate = getSampleRateFromMessage(msg, state.sampleRate);
+          }
+
+          console.log("═══════════════════════════════════════════");
+          console.log("📞 EXOTEL STREAM STARTED");
+          console.log("  Stream SID:", streamSid || "(not provided)");
+          console.log("  Call SID:", callSid || "(not provided)");
+          console.log("  Agent ID:", agentId || "(not found in map)");
+          console.log("  Sample rate (reported):", state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          console.log("═══════════════════════════════════════════");
+
+          try {
+            const result = await connectLiveKit(ws, agentId);
+            console.log("✅ connectLiveKit() returned successfully");
+            console.log("  Result:", result ? "Room object" : "undefined/null");
+          } catch (error) {
+            console.error("❌ ERROR IN connectLiveKit():", error.message);
+          }
+          break;
+        }
+        case "media": {
+          if (!msg.media || !msg.media.payload) {
+            return;
+          }
+
+          const payload = msg.media.payload;
+          const encoding = (msg.media.encoding || msg.media.codec || msg.media.format || "").toLowerCase();
+          const rawBuffer = Buffer.from(payload, "base64");
+
+          const sampleRate = getSampleRateFromMessage(msg, state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          if (state) {
+            state.sampleRate = sampleRate;
+            state.mediaCount += 1;
+          }
+
+          let pcmBuffer;
+          if (encoding.includes("mulaw")) {
+            pcmBuffer = await mulawToPcm(rawBuffer, sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          } else {
+            pcmBuffer = rawBuffer;
+          }
+
+          const normalized = resamplePcm16Mono(pcmBuffer, sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE, DEFAULT_EXOTEL_SAMPLE_RATE);
+          await sendPcmToLiveKit(normalized, DEFAULT_EXOTEL_SAMPLE_RATE, streamSid);
+          break;
+        }
+        case "mark": {
+          const markName = msg.mark?.name || msg.mark || "unknown";
+          console.log(`📍 Exotel mark received (${markName}) for stream ${streamSid || "(unknown)"}`);
+          resetExotelState(streamSid, { keepSampleRate: true });
+          break;
+        }
+        case "clear": {
+          console.log(`🧹 Exotel clear event for stream ${streamSid || "(unknown)"} - resetting buffers`);
+          resetExotelState(streamSid, { keepSampleRate: true });
+          break;
+        }
+        case "stop": {
+          console.log(`🛑 Exotel stop event for stream ${streamSid || "(unknown)"}`);
+          resetExotelState(streamSid, { keepSampleRate: false });
+          if (conn.callSid) {
+            callAgentMap.delete(conn.callSid);
+          }
+          try {
+            ws.close(1000, "stop");
+          } catch (_) {}
+          break;
+        }
+        default: {
+          console.log("🔄 Unhandled Exotel event:", event);
+        }
+      }
+    } catch (error) {
+      console.error("❌ Error processing Exotel message:", error.message);
     }
   });
 
@@ -1235,6 +1188,9 @@ wss.on("connection", (ws, req) => {
     if (conn.callSid) {
       callAgentMap.delete(conn.callSid);
       console.log("🧹 Cleaned up agentId mapping for CallSid:", conn.callSid);
+    }
+    if (conn.streamSid) {
+      exotelConnectionState.delete(conn.streamSid);
     }
     
     connections.delete(conn);
@@ -1247,6 +1203,6 @@ server.on("error", (error) => {
 
 server.listen(PORT, () => {
   console.log("Server running at port", PORT);
-  console.log(`Twilio WebSocket path: ${TWILIO_WS_PATH}`);
+  console.log(`Exotel WebSocket path: ${EXOTEL_WS_PATH}`);
   console.log(`Twiml URL: http://localhost:${PORT}/twiml`);
 });
