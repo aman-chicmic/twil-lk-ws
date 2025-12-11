@@ -158,7 +158,8 @@ function pcmToMulaw(pcmBuffer, inRate = 48000) {
 let audioFrameCount = 0; // Count for outgoing audio (LiveKit → caller)
 let receivedFrameCount = 0; // Count for incoming audio frames from LiveKit
 // Per-stream state for Exotel audio ingest
-const DEFAULT_EXOTEL_SAMPLE_RATE = 8000;
+// Use 24kHz for better audio quality (Exotel supports 8kHz, 16kHz, 24kHz)
+const DEFAULT_EXOTEL_SAMPLE_RATE = 24000;
 const exotelConnectionState = new Map(); // streamSid -> { sampleRate, mediaCount, buffer, keepAliveTimer, mediaSeen }
 let audioFrameBuffer = Buffer.alloc(0); // Buffer to batch audio frames
 // At 48kHz, 200ms = 9600 samples → 19200 bytes of 16-bit PCM
@@ -248,7 +249,44 @@ function resetExotelState(streamSid, { keepSampleRate = true } = {}) {
   });
 }
 
-// Simple linear down/upsample for mono PCM16
+// High-quality resampling using FFmpeg (for better audio quality)
+async function resamplePcm16MonoHighQuality(inputBuffer, fromRate, toRate) {
+  if (!inputBuffer || inputBuffer.length === 0) return Buffer.alloc(0);
+  if (!fromRate || !toRate || fromRate === toRate) return inputBuffer;
+  
+  return new Promise((resolve, reject) => {
+    if (!Buffer.isBuffer(inputBuffer)) {
+      return reject(new Error("inputBuffer must be a Buffer"));
+    }
+    
+    if (inputBuffer.length % 2 !== 0) {
+      inputBuffer = inputBuffer.slice(0, inputBuffer.length - 1);
+    }
+    
+    const chunks = [];
+    const inputStream = new Readable();
+    inputStream.push(inputBuffer);
+    inputStream.push(null);
+    
+    const proc = ffmpeg()
+      .input(inputStream)
+      .inputFormat("s16le")
+      .audioFrequency(fromRate)
+      .audioChannels(1)
+      // Use high-quality soxr resampler
+      .audioFilters(`aresample=resampler=soxr:osr=${toRate}:precision=28:cheby=1`)
+      .outputOptions(["-f s16le", `-ar ${toRate}`, "-ac 1"])
+      .on("error", (err) => {
+        console.error("❌ FFmpeg resampling error:", err.message);
+        reject(err);
+      })
+      .on("end", () => resolve(Buffer.concat(chunks)))
+      .pipe();
+    proc.on("data", (c) => chunks.push(c));
+  });
+}
+
+// Simple linear down/upsample for mono PCM16 (fallback for small buffers)
 function resamplePcm16Mono(inputBuffer, fromRate, toRate) {
   if (!inputBuffer || inputBuffer.length === 0) return Buffer.alloc(0);
   if (!fromRate || !toRate || fromRate === toRate) return inputBuffer;
@@ -437,20 +475,40 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
       return;
     }
     
+    // Get the target sample rate for Exotel from the stream state
+    // This should match what Exotel is actually sending (detected from start event)
+    const streamSid = twilioWsConnection.streamSid;
+    const streamState = streamSid ? exotelConnectionState.get(streamSid) : null;
+    const targetExotelRate = streamState?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
+    
+    let finalPcm = pcmBufferToUse;
+    
+    // Resample if needed (agent audio is typically 48kHz, resample to Exotel's rate)
+    // Use high-quality FFmpeg resampling for better audio quality
+    if (sampleRate !== targetExotelRate) {
+      try {
+        finalPcm = await resamplePcm16MonoHighQuality(pcmBufferToUse, sampleRate, targetExotelRate);
+      } catch (err) {
+        console.warn("⚠️  High-quality resampling failed, using linear fallback:", err.message);
+        finalPcm = resamplePcm16Mono(pcmBufferToUse, sampleRate, targetExotelRate);
+      }
+    }
+    
     // Log first conversion for debugging
     if (audioFrameCount === 0) {
-      console.log("🔄 Converting PCM to mulaw:");
-      console.log("  Buffer length:", pcmBufferToUse.length, "bytes");
-      console.log("  Sample rate:", sampleRate);
-      console.log("  Samples:", pcmBufferToUse.length / 2);
+      console.log("🔄 Sending PCM16 to Exotel:");
+      console.log("  Input rate:", sampleRate, "Hz");
+      console.log("  Output rate:", targetExotelRate, "Hz");
+      console.log("  Input samples:", pcmBufferToUse.length / 2);
+      console.log("  Output samples:", finalPcm.length / 2);
+      console.log("  Buffer length:", finalPcm.length, "bytes");
     }
 
-    // Convert PCM to mulaw (Twilio expects 8kHz mulaw)
-    // FFmpeg will handle high-quality resampling from input rate to 8kHz
-    const mulaw = await pcmToMulaw(pcmBufferToUse, sampleRate || 48000);
-    const payload = mulaw.toString("base64");
+    // Send PCM16 (not mulaw) to Exotel at 24kHz for better quality
+    // Exotel accepts base64-encoded PCM16 at various sample rates
+    const payload = finalPcm.toString("base64");
 
-    // Send to Twilio via WebSocket
+    // Send to Exotel via WebSocket
     const message = {
       event: "media",
       streamSid: twilioWsConnection.streamSid,
@@ -464,10 +522,10 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
     // Log every 50 frames to avoid spam (about once per second at 50fps)
     audioFrameCount++;
     if (audioFrameCount % 50 === 0) {
-      console.log("📤 Sent audio frame to Twilio (#" + audioFrameCount + ")");
+      console.log("📤 Sent audio frame to Exotel (#" + audioFrameCount + ")");
     }
   } catch (error) {
-    console.error("Error sending audio to Twilio:", error.message);
+    console.error("Error sending audio to Exotel:", error.message);
   }
 }
 
@@ -1311,19 +1369,43 @@ wss.on("connection", (ws, req) => {
           if (callSid && agentId) {
             callAgentMap.set(callSid, agentId); // ensure future lookups succeed
           }
-          // Store effective rate BEFORE clearing pendingSampleRate (needed for connectLiveKit)
-          let effectiveRate = conn.pendingSampleRate || state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
+          // Detect Exotel's actual sample rate from start event (most reliable)
+          // Exotel reports this in start.media_format.sample_rate
+          const exotelReportedRate = msg.start?.media_format?.sample_rate || 
+                                     msg.start?.mediaFormat?.sample_rate ||
+                                     msg.media_format?.sample_rate ||
+                                     msg.mediaFormat?.sample_rate;
           
-          if (state) {
-            // Prioritize query parameter sample rate, then message rate, then existing state
-            const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
-            const pending = conn.pendingSampleRate || msgRate || state.sampleRate;
-            const parsedRate = parseInt(pending || DEFAULT_SAMPLE_RATE, 10);
-            if (Number.isFinite(parsedRate) && parsedRate > 0) {
-              state.sampleRate = parsedRate;
-              effectiveRate = parsedRate; // Update effective rate with parsed value
+          // Parse the reported rate (might be string or number)
+          let detectedRate = null;
+          if (exotelReportedRate) {
+            const parsed = parseInt(exotelReportedRate, 10);
+            if (Number.isFinite(parsed) && parsed > 0) {
+              detectedRate = parsed;
             }
           }
+          
+          // Priority: 1) Query param, 2) Exotel reported rate, 3) State rate, 4) Default
+          // But prefer Exotel's reported rate if it's reasonable (8k, 16k, 24k)
+          let effectiveRate = conn.pendingSampleRate || 
+                              (detectedRate && [8000, 16000, 24000].includes(detectedRate) ? detectedRate : null) ||
+                              state?.sampleRate || 
+                              DEFAULT_EXOTEL_SAMPLE_RATE;
+          
+          if (state) {
+            // Update state with the effective rate
+            const parsedRate = parseInt(effectiveRate, 10);
+            if (Number.isFinite(parsedRate) && parsedRate > 0) {
+              state.sampleRate = parsedRate;
+              effectiveRate = parsedRate;
+            }
+          }
+          
+          console.log("🎵 Sample rate detection:");
+          console.log("  Exotel reported:", detectedRate || "(not found)");
+          console.log("  Query param:", conn.pendingSampleRate || "(not set)");
+          console.log("  State rate:", state?.sampleRate || "(not set)");
+          console.log("  Effective rate:", effectiveRate);
 
           // Send a quick silence frame back to Exotel to keep the stream alive
           if (!EXOTEL_NO_LIVEKIT && normalizedStreamSid) {
@@ -1346,9 +1428,7 @@ wss.on("connection", (ws, req) => {
           console.log("  Stream SID:", normalizedStreamSid || "(not provided)");
           console.log("  Call SID:", callSid || "(not provided)");
           console.log("  Agent ID:", agentId || "(not found in map)");
-          console.log("  Sample rate (query):", conn.pendingSampleRate || "(not set)");
-          console.log("  Sample rate (state):", state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
-          console.log("  Sample rate (effective):", effectiveRate);
+          console.log("  Sample rate (effective):", effectiveRate, "Hz");
           console.log("═══════════════════════════════════════════");
 
           // Clear pending rate after we've used it
@@ -1402,10 +1482,18 @@ wss.on("connection", (ws, req) => {
           }
 
           const targetRate = state?.sampleRate || sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
-          const normalized =
-            sampleRate && targetRate && sampleRate !== targetRate
-              ? resamplePcm16Mono(pcmBuffer, sampleRate, targetRate)
-              : pcmBuffer;
+          let normalized = pcmBuffer;
+          
+          // Resample incoming audio if needed (Exotel may send 8kHz, we use 24kHz for LiveKit)
+          if (sampleRate && targetRate && sampleRate !== targetRate) {
+            try {
+              // Use high-quality resampling for better audio quality
+              normalized = await resamplePcm16MonoHighQuality(pcmBuffer, sampleRate, targetRate);
+            } catch (err) {
+              console.warn("⚠️  High-quality resampling failed for incoming audio, using linear fallback:", err.message);
+              normalized = resamplePcm16Mono(pcmBuffer, sampleRate, targetRate);
+            }
+          }
           // Simple noise gate: drop frames with very low energy to avoid hot-mic STT
           if (shouldDropForNoise(normalized, EXOTEL_NOISE_GATE)) {
             if (state && state.mediaCount % 100 === 0) {
