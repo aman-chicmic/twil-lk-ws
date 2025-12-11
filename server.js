@@ -25,6 +25,8 @@ let lkRoom = null;
 let lkAudioSource = null;
 let twilioWsConnection = null; // Store the active Twilio WebSocket connection
 let trackPublished = false; // Track if our audio track has been published
+let participantCheckInterval = null; // Store interval ID for participant checks
+let sidCheckInterval = null; // Store interval ID for SID checks
 
 // Store agentId by CallSid - Twilio sends CallSid when requesting TwiML
 const callAgentMap = new Map(); // Map<CallSid, agentId>
@@ -533,6 +535,7 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
 async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRateOverride = null) {
   console.log("🔌 connectLiveKit called");
   console.log("  Agent ID:", agentId || "(not provided)");
+  console.log("  Current state - lkRoom:", lkRoom ? "exists" : "null", "eventHandlersSetup:", eventHandlersSetup);
   
   // Store WebSocket connection for sending audio back
   twilioWsConnection = wsConnection;
@@ -541,17 +544,53 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRat
   }
   
   // Always create a fresh connection for each call to ensure clean state
-  // Disconnect existing room if any
+    // Disconnect existing room if any (with timeout to prevent hanging)
   if (lkRoom) {
     console.log("⚠️  Disconnecting existing room before creating new connection...");
+    const oldRoom = lkRoom;
+    
+    // Clear any running intervals first
+    if (participantCheckInterval) {
+      clearInterval(participantCheckInterval);
+      participantCheckInterval = null;
+    }
+    if (sidCheckInterval) {
+      clearInterval(sidCheckInterval);
+      sidCheckInterval = null;
+    }
+    
+    // Immediately clear reference to allow new connection
+    lkRoom = null;
+    lkAudioSource = null;
+    eventHandlersSetup = false;
+    trackPublished = false;
+    
+    // Disconnect with timeout (don't block)
     try {
-      await lkRoom.disconnect();
+      await Promise.race([
+        oldRoom.disconnect(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Disconnect timeout")), 2000))
+      ]);
+      console.log("✅ Old room disconnected");
     } catch (e) {
-      console.warn("  Warning: Error disconnecting room:", e.message);
+      console.warn("  Warning: Error or timeout disconnecting room:", e.message);
+    }
+  } else {
+    // Ensure clean state even if no room exists
+    console.log("🧹 Ensuring clean state for new connection...");
+    // Clear any running intervals
+    if (participantCheckInterval) {
+      clearInterval(participantCheckInterval);
+      participantCheckInterval = null;
+    }
+    if (sidCheckInterval) {
+      clearInterval(sidCheckInterval);
+      sidCheckInterval = null;
     }
     lkRoom = null;
     lkAudioSource = null;
     eventHandlersSetup = false;
+    trackPublished = false;
   }
   
   console.log("🆕 Creating new LiveKit connection...");
@@ -766,12 +805,18 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRat
         console.log("   ⚠️  If agent still doesn't receive audio, SID assignment may be required");
         
         // Set up a listener to log when SID is finally assigned
-        const sidCheckInterval = setInterval(() => {
+        sidCheckInterval = setInterval(() => {
+          if (!lkRoom) {
+            clearInterval(sidCheckInterval);
+            sidCheckInterval = null;
+            return;
+          }
           const currentPub = Array.from(lkRoom.localParticipant.trackPublications.values()).find(
             p => p.track === localTrack || p.trackName === trackName || p.track?.name === trackName
           );
           if (currentPub && currentPub.trackSid) {
             clearInterval(sidCheckInterval);
+            sidCheckInterval = null;
             console.log("═══════════════════════════════════════════");
             console.log("✅ Track SID finally assigned:", currentPub.trackSid);
             console.log("   Track Name:", currentPub.trackName || trackName);
@@ -782,7 +827,10 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRat
         
         // Clear interval after 30 seconds
         setTimeout(() => {
-          clearInterval(sidCheckInterval);
+          if (sidCheckInterval) {
+            clearInterval(sidCheckInterval);
+            sidCheckInterval = null;
+          }
         }, 30000);
       }
     } catch (publishError) {
@@ -812,7 +860,12 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRat
     // Set up periodic check for participants (every 2 seconds for 30 seconds)
     // Agent should auto-join, but it might take a few seconds
     let checkCount = 0;
-    const participantCheckInterval = setInterval(() => {
+    participantCheckInterval = setInterval(() => {
+      if (!lkRoom) {
+        clearInterval(participantCheckInterval);
+        participantCheckInterval = null;
+        return;
+      }
       checkCount++;
       const remoteCount = lkRoom.remoteParticipants.size;
       console.log(`🔍 [${checkCount * 2}s] Checking room state - Remote participants: ${remoteCount}`);
@@ -845,8 +898,9 @@ async function connectLiveKit(wsConnection, agentId, streamSid = null, sampleRat
       
       if (checkCount >= 15) {
         clearInterval(participantCheckInterval);
+        participantCheckInterval = null;
         console.log("⏹️  Stopped periodic participant checks (waited 30 seconds)");
-        if (lkRoom.remoteParticipants.size === 0) {
+        if (lkRoom && lkRoom.remoteParticipants && lkRoom.remoteParticipants.size === 0) {
           console.log("❌ NO AGENT JOINED THE ROOM!");
           console.log("   Make sure:");
           console.log("   1. Your agent server is running");
@@ -1536,46 +1590,78 @@ wss.on("connection", (ws, req) => {
           }
           exotelSockets.delete(streamSid);
           
-          // Clean up LiveKit room and disconnect
+          // Clean up LiveKit room and disconnect (with timeout to prevent hanging)
           if (!EXOTEL_NO_LIVEKIT && lkRoom) {
             console.log("🧹 Cleaning up LiveKit room and disconnecting...");
-            try {
-              const roomName = lkRoom.name;
-              
-              // Disconnect from the room first
-              await lkRoom.disconnect();
+            const roomName = lkRoom.name;
+            const oldRoom = lkRoom;
+            
+            // Clear any running intervals first
+            if (participantCheckInterval) {
+              clearInterval(participantCheckInterval);
+              participantCheckInterval = null;
+            }
+            if (sidCheckInterval) {
+              clearInterval(sidCheckInterval);
+              sidCheckInterval = null;
+            }
+            
+            // Immediately reset state to allow new connections
+            lkRoom = null;
+            lkAudioSource = null;
+            trackPublished = false;
+            eventHandlersSetup = false;
+            audioFrameCount = 0;
+            receivedFrameCount = 0;
+            twilioWsConnection = null;
+            
+            // Disconnect with timeout (don't block on this)
+            Promise.race([
+              oldRoom.disconnect().catch(err => {
+                console.warn("⚠️  Error during disconnect:", err.message);
+              }),
+              new Promise((_, reject) => setTimeout(() => reject(new Error("Disconnect timeout")), 3000))
+            ]).then(() => {
               console.log(`✅ Disconnected from LiveKit room: ${roomName}`);
               
-              // Delete the room using LiveKit API
-              try {
-                const livekitUrl = process.env.LIVEKIT_WS_URL;
-                const apiKey = process.env.LIVEKIT_API_KEY;
-                const apiSecret = process.env.LIVEKIT_API_SECRET;
-                
-                if (livekitUrl && apiKey && apiSecret) {
-                  const roomService = new RoomServiceClient(livekitUrl, apiKey, apiSecret);
-                  await roomService.deleteRoom(roomName);
+              // Delete the room using LiveKit API (don't block on this either)
+              const livekitUrl = process.env.LIVEKIT_WS_URL;
+              const apiKey = process.env.LIVEKIT_API_KEY;
+              const apiSecret = process.env.LIVEKIT_API_SECRET;
+              
+              if (livekitUrl && apiKey && apiSecret) {
+                const roomService = new RoomServiceClient(livekitUrl, apiKey, apiSecret);
+                roomService.deleteRoom(roomName).then(() => {
                   console.log(`✅ Deleted LiveKit room: ${roomName}`);
-                } else {
-                  console.log("⚠️  LiveKit API credentials not available, room will auto-cleanup");
-                }
-              } catch (deleteError) {
-                console.warn("⚠️  Could not delete room via API (will auto-cleanup):", deleteError.message);
+                }).catch(deleteError => {
+                  console.warn("⚠️  Could not delete room via API (will auto-cleanup):", deleteError.message);
+                });
+              } else {
+                console.log("⚠️  LiveKit API credentials not available, room will auto-cleanup");
               }
-              
-              // Clean up resources
-              lkRoom = null;
-              lkAudioSource = null;
-              trackPublished = false;
-              
-              console.log("✅ LiveKit resources cleaned up");
-            } catch (error) {
-              console.error("❌ Error cleaning up LiveKit room:", error.message);
-              // Still clean up local references even if disconnect fails
-              lkRoom = null;
-              lkAudioSource = null;
-              trackPublished = false;
+            }).catch(err => {
+              console.warn("⚠️  Disconnect timed out or failed, continuing anyway:", err.message);
+            });
+            
+            console.log("✅ LiveKit resources cleaned up - ready for next call");
+          } else {
+            // Even if no room exists, reset state variables
+            // Clear any running intervals
+            if (participantCheckInterval) {
+              clearInterval(participantCheckInterval);
+              participantCheckInterval = null;
             }
+            if (sidCheckInterval) {
+              clearInterval(sidCheckInterval);
+              sidCheckInterval = null;
+            }
+            lkRoom = null;
+            lkAudioSource = null;
+            trackPublished = false;
+            eventHandlersSetup = false;
+            audioFrameCount = 0;
+            receivedFrameCount = 0;
+            twilioWsConnection = null;
           }
           
           // Let Exotel close; avoid double-close warnings on our side
