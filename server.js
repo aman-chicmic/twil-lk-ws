@@ -7,6 +7,7 @@ const ffmpeg = require('fluent-ffmpeg');
 ffmpeg.setFfmpegPath(ffmpegPath);
 const { createToken } = require('./livekit_token');
 const { Room, AudioSource, LocalAudioTrack, RoomEvent, Track, TrackKind, TrackSource, AudioStream, AudioFrame } = require('@livekit/rtc-node');
+const { RoomServiceClient } = require('livekit-server-sdk');
 require('dotenv').config();
 
 const PORT = process.env.PORT || 8080;
@@ -1534,6 +1535,49 @@ wss.on("connection", (ws, req) => {
             callAgentMap.delete(conn.callSid);
           }
           exotelSockets.delete(streamSid);
+          
+          // Clean up LiveKit room and disconnect
+          if (!EXOTEL_NO_LIVEKIT && lkRoom) {
+            console.log("🧹 Cleaning up LiveKit room and disconnecting...");
+            try {
+              const roomName = lkRoom.name;
+              
+              // Disconnect from the room first
+              await lkRoom.disconnect();
+              console.log(`✅ Disconnected from LiveKit room: ${roomName}`);
+              
+              // Delete the room using LiveKit API
+              try {
+                const livekitUrl = process.env.LIVEKIT_WS_URL;
+                const apiKey = process.env.LIVEKIT_API_KEY;
+                const apiSecret = process.env.LIVEKIT_API_SECRET;
+                
+                if (livekitUrl && apiKey && apiSecret) {
+                  const roomService = new RoomServiceClient(livekitUrl, apiKey, apiSecret);
+                  await roomService.deleteRoom(roomName);
+                  console.log(`✅ Deleted LiveKit room: ${roomName}`);
+                } else {
+                  console.log("⚠️  LiveKit API credentials not available, room will auto-cleanup");
+                }
+              } catch (deleteError) {
+                console.warn("⚠️  Could not delete room via API (will auto-cleanup):", deleteError.message);
+              }
+              
+              // Clean up resources
+              lkRoom = null;
+              lkAudioSource = null;
+              trackPublished = false;
+              
+              console.log("✅ LiveKit resources cleaned up");
+            } catch (error) {
+              console.error("❌ Error cleaning up LiveKit room:", error.message);
+              // Still clean up local references even if disconnect fails
+              lkRoom = null;
+              lkAudioSource = null;
+              trackPublished = false;
+            }
+          }
+          
           // Let Exotel close; avoid double-close warnings on our side
           break;
         }
