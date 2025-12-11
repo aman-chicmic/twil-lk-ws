@@ -169,7 +169,7 @@ const EXOTEL_KEEPALIVE_INTERVAL_MS = 500; // send until first media arrives
 const EXOTEL_TEST_TONE_MS = 200;
 const EXOTEL_NO_LIVEKIT = process.env.EXOTEL_NO_LIVEKIT === "1"; // disable LiveKit path and keepalives if set
 const DEFAULT_SAMPLE_RATE = DEFAULT_EXOTEL_SAMPLE_RATE; // alias for clarity
-const EXOTEL_NOISE_GATE = parseInt(process.env.EXOTEL_NOISE_GATE || "400", 10); // abs amplitude threshold; drop frames below
+const EXOTEL_NOISE_GATE = parseInt(process.env.EXOTEL_NOISE_GATE || "800", 10); // abs amplitude threshold; drop frames below (increased from 400 to reduce noise)
 
 function getStreamIdFromMessage(msg) {
   return msg?.streamSid || msg?.stream_sid || msg?.stream_id || null;
@@ -214,16 +214,21 @@ function shouldDropForNoise(pcmBuffer, threshold = EXOTEL_NOISE_GATE) {
   return true; // all samples below threshold
 }
 
-function ensureExotelState(streamSid) {
+function ensureExotelState(streamSid, pendingSampleRate = null) {
   if (!streamSid) return null;
   if (!exotelConnectionState.has(streamSid)) {
+    const initialRate = pendingSampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
     exotelConnectionState.set(streamSid, {
-      sampleRate: DEFAULT_EXOTEL_SAMPLE_RATE,
+      sampleRate: initialRate,
       mediaCount: 0,
       buffer: Buffer.alloc(0),
       keepAliveTimer: null,
-      mediaSeen: false,
+          mediaSeen: false,
     });
+  } else if (pendingSampleRate) {
+    // Update existing state if we have a pending rate from query
+    const state = exotelConnectionState.get(streamSid);
+    state.sampleRate = pendingSampleRate;
   }
   return exotelConnectionState.get(streamSid);
 }
@@ -306,10 +311,30 @@ async function flushBufferedExotel(streamSid) {
   if (!streamSid) return;
   const state = exotelConnectionState.get(streamSid);
   if (!state || !state.buffer || state.buffer.length === 0) return;
+  
+  // Wait for AudioSource to be ready before flushing
   if (!lkAudioSource) {
-    console.warn("⚠️  Cannot flush buffered audio; AudioSource not ready for stream", streamSid);
+    console.warn("⚠️  Cannot flush buffered audio: AudioSource not ready");
     return;
   }
+  
+  // Wait for AudioSource to be fully ready after track publication
+  // This prevents InvalidState errors when trying to capture immediately after publish
+  try {
+    if (lkAudioSource.promise) {
+      await Promise.race([
+        lkAudioSource.promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("AudioSource.promise timeout")), 2000))
+      ]).catch(() => {
+        // Continue even if promise doesn't resolve - AudioSource might still work
+      });
+    }
+    // Additional small delay to ensure track is fully ready
+    await new Promise(resolve => setTimeout(resolve, 200));
+  } catch (err) {
+    // Continue anyway - AudioSource might work even if promise fails
+  }
+  
   try {
     await sendPcmToLiveKit(state.buffer, state.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE, streamSid);
     state.buffer = Buffer.alloc(0);
@@ -404,6 +429,12 @@ async function sendAudioToTwilio(pcmBuffer, sampleRate = 48000) {
       } else {
         throw new Error(`Cannot convert to Buffer. Type: ${typeof pcmBuffer}, constructor: ${pcmBuffer?.constructor?.name}`);
       }
+    }
+    
+    // Apply noise gate to outgoing audio (agent → caller) to reduce continuous noise
+    if (shouldDropForNoise(pcmBufferToUse, EXOTEL_NOISE_GATE)) {
+      // Drop low-energy frames to prevent sending silence/noise
+      return;
     }
     
     // Log first conversion for debugging
@@ -1183,9 +1214,11 @@ const connections = new Set();
 wss.on("connection", (ws, req) => {
   console.log("Exotel WSS connected");
   console.log("Connection from:", req.headers.origin || req.headers.host);
+  console.log("WebSocket URL:", req.url);
   
   const conn = { ws, streamSid: null, agentId: null, callSid: null };
   conn.pendingSampleRate = getSampleRateFromQuery(req);
+  console.log("Query sample rate:", conn.pendingSampleRate || "(not found)");
   connections.add(conn);
 
   // WebSocket connection error handling
@@ -1208,7 +1241,7 @@ wss.on("connection", (ws, req) => {
     if (streamSid && !conn.streamSid) {
       conn.streamSid = streamSid;
     }
-    const state = streamSid ? ensureExotelState(streamSid) : null;
+    const state = streamSid ? ensureExotelState(streamSid, conn.pendingSampleRate) : null;
 
     if (event !== "media") {
       console.log("📨 Received event:", event, "streamSid:", streamSid || "(unknown)");
@@ -1227,6 +1260,7 @@ wss.on("connection", (ws, req) => {
           }
           twilioWsConnection = ws; // reuse existing sender for agent audio (naming kept for compatibility)
           if (state) {
+            // Prioritize query parameter sample rate
             const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
             const pending = conn.pendingSampleRate || msgRate || state.sampleRate;
             if (pending) {
@@ -1234,6 +1268,10 @@ wss.on("connection", (ws, req) => {
               if (Number.isFinite(parsed) && parsed > 0) {
                 state.sampleRate = parsed;
               }
+            }
+            // Clear pending rate after using it
+            if (conn.pendingSampleRate) {
+              conn.pendingSampleRate = null;
             }
           }
           console.log("✅ Exotel connected event; streamSid:", ws.streamSid || "(missing)");
@@ -1273,12 +1311,17 @@ wss.on("connection", (ws, req) => {
           if (callSid && agentId) {
             callAgentMap.set(callSid, agentId); // ensure future lookups succeed
           }
+          // Store effective rate BEFORE clearing pendingSampleRate (needed for connectLiveKit)
+          let effectiveRate = conn.pendingSampleRate || state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE;
+          
           if (state) {
+            // Prioritize query parameter sample rate, then message rate, then existing state
             const msgRate = getSampleRateFromMessage(msg, state.sampleRate);
             const pending = conn.pendingSampleRate || msgRate || state.sampleRate;
             const parsedRate = parseInt(pending || DEFAULT_SAMPLE_RATE, 10);
             if (Number.isFinite(parsedRate) && parsedRate > 0) {
               state.sampleRate = parsedRate;
+              effectiveRate = parsedRate; // Update effective rate with parsed value
             }
           }
 
@@ -1303,13 +1346,22 @@ wss.on("connection", (ws, req) => {
           console.log("  Stream SID:", normalizedStreamSid || "(not provided)");
           console.log("  Call SID:", callSid || "(not provided)");
           console.log("  Agent ID:", agentId || "(not found in map)");
-          console.log("  Sample rate (reported):", state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          console.log("  Sample rate (query):", conn.pendingSampleRate || "(not set)");
+          console.log("  Sample rate (state):", state?.sampleRate || DEFAULT_EXOTEL_SAMPLE_RATE);
+          console.log("  Sample rate (effective):", effectiveRate);
           console.log("═══════════════════════════════════════════");
+
+          // Clear pending rate after we've used it
+          if (conn.pendingSampleRate) {
+            conn.pendingSampleRate = null;
+          }
 
           if (!EXOTEL_NO_LIVEKIT) {
             try {
-              const result = await connectLiveKit(ws, agentId, normalizedStreamSid, state?.sampleRate);
+              const result = await connectLiveKit(ws, agentId, normalizedStreamSid, effectiveRate);
               console.log("✅ connectLiveKit() returned successfully");
+              // Wait a bit for AudioSource to be fully ready before flushing
+              await new Promise(resolve => setTimeout(resolve, 300));
               await flushBufferedExotel(normalizedStreamSid);
             } catch (error) {
               console.error("❌ ERROR IN connectLiveKit():", error.message);
@@ -1318,7 +1370,7 @@ wss.on("connection", (ws, req) => {
           break;
         }
         case "media": {
-          console.log("📡 Received media event");
+          // console.log("📡 Received media event");
           if (!msg.media || !msg.media.payload) {
             return;
           }
@@ -1356,6 +1408,10 @@ wss.on("connection", (ws, req) => {
               : pcmBuffer;
           // Simple noise gate: drop frames with very low energy to avoid hot-mic STT
           if (shouldDropForNoise(normalized, EXOTEL_NOISE_GATE)) {
+            if (state && state.mediaCount % 100 === 0) {
+              // Log occasionally to show noise gate is working
+              console.log("🔇 Noise gate: dropped low-energy frame");
+            }
             return;
           }
           if (EXOTEL_NO_LIVEKIT) {
@@ -1369,7 +1425,7 @@ wss.on("connection", (ws, req) => {
             }
             return;
           }
-          await sendPcmToLiveKit(normalized, DEFAULT_EXOTEL_SAMPLE_RATE, streamSid);
+          await sendPcmToLiveKit(normalized, targetRate, streamSid);
           break;
         }
         case "mark": {
